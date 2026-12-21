@@ -135,6 +135,10 @@ def main():
     for fuel_key, item in current.items():
         if fuel_key not in {'diesel', 'gasoline', 'lpg'} or not is_push_eligible(item):
             continue
+        # Do not replay an already displayed, recovered expectation simply
+        # because an earlier bad scan removed it. Realizations stay eligible.
+        if item.get('restored_previously_displayed') and item.get('status') in {'up', 'down'}:
+            continue
         if signature(item) == signature(previous.get(fuel_key)):
             continue
         events.append(item)
