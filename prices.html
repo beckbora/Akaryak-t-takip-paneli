@@ -164,56 +164,85 @@ document.getElementById('scanBtn')?.addEventListener('click',()=>setTimeout(()=>
 setInterval(()=>refreshPriceExpectation(false),600000);
 </script>
 <script>
-function brentFmt(n,d=2){return n==null||Number.isNaN(Number(n))?'—':Number(n).toLocaleString('tr-TR',{minimumFractionDigits:d,maximumFractionDigits:d})}
-async function refreshBrentModel(){
-  const headline=document.getElementById('brentHeadline');
-  if(!headline)return;
-  try{
-    const r=await fetch('brent.json?t='+Date.now(),{cache:'no-store'});
-    const d=await r.json();
-    if(!r.ok||d.error)throw new Error(d.error||'Brent verisi alınamadı');
-    const b=d.brent||{},fx=d.usdtry||{},m=d.turkey_model||{};
-    document.getElementById('brentPrice').textContent=brentFmt(b.price_usd_bbl)+' $/varil';
-    document.getElementById('brentFx').textContent=brentFmt(fx.rate,2);
-    const pctText=(v)=>{v=Number(v||0);return (v>0?'▲ +':v<0?'▼ ':'• ')+brentFmt(v,2)+'%';};
-    const dirClass=(v)=>Number(v||0)>0?'up':Number(v||0)<0?'down':'flat';
-    const bm=document.getElementById('brentMove'),fm=document.getElementById('brentFxMove');
-    bm.className='brentSub '+dirClass(b.change_percent);bm.textContent='Önceki kapanışa göre '+pctText(b.change_percent);
-    fm.className='brentSub '+dirClass(fx.change_percent);fm.textContent='Önceki kapanışa göre '+pctText(fx.change_percent);
-    const models=d.fuel_models||{};
-    const renderFuelModel=(key,prefix)=>{
-      const fm=models[key]||{},impact=Number(fm.estimated_impact_tl_l||0),state=impact>0?'up':impact<0?'down':'flat',sign=impact>0?'+':'';
-      const value=document.getElementById(prefix+'Impact'),icon=document.getElementById(prefix+'ImpactIcon'),text=document.getElementById(prefix+'ImpactText');
-      if(value){value.className='impactValue '+state;value.textContent=sign+brentFmt(impact)+' TL/L'}
-      if(icon){icon.className='impactIcon '+state;icon.textContent=impact>0?'🔺':impact<0?'🔻':'⚪'}
-      if(text){
-        const next=Number(fm.next_cycle_signal_tl_l||0),ns=next>0?'+':'',nextState=next>0?'up':next<0?'down':'flat';
-        text.className='brentSub '+state;
-        text.innerHTML=(fm.estimate_basis||'CIF Med günlük hesabı')+'<br><span class="'+nextState+'">Sonraki fiyatlama baskısı: '+ns+brentFmt(next)+' TL/L</span>';
-      }
-    };
-    renderFuelModel('diesel','diesel');renderFuelModel('gasoline','gasoline');
-    const activeKey=(m.fuel_key||'diesel'),active=models[activeKey]||{},impact=Number(active.estimated_impact_tl_l||m.estimated_pump_impact_tl_l||0),sign=impact>0?'+':'';
-    headline.className='brentHeadline '+(active.status||m.status||'flat');
-    headline.textContent=(impact>0?'🔺 ':impact<0?'🔻 ':'⚪ ')+(active.fuel||'Türkiye modeli')+' · '+(active.label||m.label||'Belirgin fiyat baskısı yok')+(Math.abs(impact)>=0.15?' · yaklaşık '+sign+brentFmt(impact)+' TL/L':'');
-    const compareRows=document.getElementById('brentCompareRows');
-    if(compareRows){
-      const rows=['diesel','gasoline'].map(key=>{
-        const fm=models[key]||{},c=fm.comparison||{},mv=Number(fm.estimated_impact_tl_l||0),ms=mv>0?'+':'';
-        const calc=Number(fm.calculated_estimate_tl_l??mv),cs=calc>0?'+':'';
-        if(!c.available)return '<div class="modelCompareRow"><b>'+(fm.fuel||key.toUpperCase())+'</b><span>Hesaplama <b>'+cs+brentFmt(calc)+' TL/L</b></span><span class="compareBadge none">Haber beklentisi yok</span></div>';
-        const ev=Number(c.expectation_tl_l||0),es=ev>0?'+':'';
-        return '<div class="modelCompareRow"><b>'+(fm.fuel||key.toUpperCase())+'</b><span>Hesaplama <b>'+cs+brentFmt(calc)+' TL/L</b> · Haber <b>'+es+brentFmt(ev)+' TL/L</b></span><span class="compareBadge '+(c.status||'none')+'">'+(c.label||'Karşılaştırılıyor')+'</span></div>';
-      }).join('');
-      compareRows.innerHTML=rows;
+function brentFmt(n,d=2){return n==null||!Number.isFinite(Number(n))?'—':Number(n).toLocaleString('tr-TR',{minimumFractionDigits:d,maximumFractionDigits:d})}
+function brentHas(n){return n!==null&&n!==undefined&&Number.isFinite(Number(n))}
+function brentStamp(value){const d=new Date(value||'');return Number.isNaN(d.getTime())?'':d.toLocaleString('tr-TR',{dateStyle:'short',timeStyle:'short',timeZone:'Europe/Istanbul'})}
+function brentText(id,value){const el=document.getElementById(id);if(el)el.textContent=value}
+function brentSigned(value){return brentHas(value)?(Number(value)>0?'+':'')+brentFmt(value)+' TL/L':'—'}
+function renderBrentSnapshot(d){
+  const b=d.brent||{},fx=d.usdtry||{},models=d.fuel_models||{},m=d.turkey_model||{};
+  const legacyFailure=!!d.error;
+  const stale=!d.updated_at||Date.now()-Date.parse(d.updated_at)>30*60000;
+  const showBrent=!legacyFailure&&brentHas(b.price_usd_bbl);
+  const showFx=!legacyFailure&&brentHas(fx.rate);
+  brentText('brentPrice',showBrent?brentFmt(b.price_usd_bbl)+' $/varil':'—');
+  brentText('brentFx',showFx?brentFmt(fx.rate):'—');
+  const renderMove=(id,quote,available)=>{
+    const el=document.getElementById(id);if(!el)return;
+    const v=quote.change_percent;
+    const cls=available&&brentHas(v)?Number(v)>0?'up':Number(v)<0?'down':'flat':'flat';
+    el.className='brentSub '+cls;
+    el.textContent=available?(brentHas(v)?'Önceki kapanışa göre '+(Number(v)>0?'▲ +':Number(v)<0?'▼ ':'• ')+brentFmt(v)+'%':'Önceki kapanış mevcut değil')+(quote.market_time?' · '+brentStamp(quote.market_time):''):'Veri alınamadı';
+  };
+  renderMove('brentMove',b,showBrent);renderMove('brentFxMove',fx,showFx);
+  const rendered=[];
+  for(const [key,prefix,label] of [['diesel','diesel','MOTORİN'],['gasoline','gasoline','BENZİN']]){
+    const fm=models[key]||{},available=!legacyFailure&&brentHas(fm.estimated_impact_tl_l);
+    const value=document.getElementById(prefix+'Impact'),icon=document.getElementById(prefix+'ImpactIcon'),description=document.getElementById(prefix+'ImpactText');
+    const impact=available?Number(fm.estimated_impact_tl_l):null,state=impact>0?'up':impact<0?'down':'flat';
+    if(value){value.className='impactValue '+state;value.textContent=available?brentSigned(impact):'—'}
+    if(icon){icon.className='impactIcon '+state;icon.textContent=available?(impact>0?'🔺':impact<0?'🔻':'⚪'):'—'}
+    if(description){
+      description.className='brentSub '+state;
+      description.textContent=available?(fm.estimate_basis||'CIF Med günlük hesabı'):(d.model_errors?.[key]||'Güncel hesap için gerekli veri yok');
+      if(available){description.appendChild(document.createElement('br'));const next=document.createElement('span');next.textContent='Sonraki fiyatlama baskısı: '+brentSigned(stale?null:fm.next_cycle_signal_tl_l);description.appendChild(next)}
     }
-    const stamp=d.updated_at?new Date(d.updated_at):null;
-    document.getElementById('brentUpdated').textContent=stamp&&!isNaN(stamp)?'Güncellendi: '+stamp.toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'})+' · 10 dk':'10 dakikada bir güncellenir';
-  }catch(e){
-    headline.className='brentHeadline flat';
-    headline.textContent='Brent tahmini şu anda alınamıyor';
-    document.getElementById('brentUpdated').textContent='Sonraki 10 dk taramasında yeniden denenecek';
+    rendered.push({key,label,available,fm,impact});
   }
+  const headline=document.getElementById('brentHeadline');
+  if(headline){
+    const active=rendered.find(x=>x.key===m.fuel_key&&x.available)||rendered.find(x=>x.available);
+    headline.className='brentHeadline '+(active&&!stale?(active.fm.status||'flat'):'flat');
+    headline.textContent=active?(stale?'Son kayıt (güncel tarama bekleniyor) · ':'')+active.label+' · '+(active.fm.label||'CIF Med hesaplaması')+(Math.abs(active.impact)>=0.15?' · yaklaşık '+brentSigned(active.impact):''):
+      (showBrent||showFx?'Piyasa verileri mevcut · CIF Med hesabı eksik':'Brent tahmini şu anda alınamıyor');
+  }
+  const compareRows=document.getElementById('brentCompareRows');
+  if(compareRows){
+    compareRows.replaceChildren();
+    for(const row of rendered){
+      const div=document.createElement('div');div.className='modelCompareRow';
+      const label=document.createElement('b');label.textContent=row.label;
+      const values=document.createElement('span');values.textContent='Hesaplama '+brentSigned(row.impact);
+      const badge=document.createElement('span');badge.className='compareBadge none';
+      const c=row.fm.comparison||{};
+      if(row.available&&!stale&&c.available&&Number(c.confirmation_count)>=2&&brentHas(c.expectation_tl_l)){
+        values.textContent+=' · Haber '+brentSigned(c.expectation_tl_l);badge.className='compareBadge '+(c.status||'none');badge.textContent=c.label||'Karşılaştırma';
+      }else{badge.textContent=!row.available||stale?'Karşılaştırma için güncel veri yok':'Teyitli tutar yok'}
+      div.append(label,values,badge);compareRows.appendChild(div);
+    }
+  }
+  const stamp=document.getElementById('brentUpdated');
+  if(stamp){
+    stamp.textContent=(d.updated_at?'Son tarama: '+brentStamp(d.updated_at):'Tarama kaydı yok')+(stale?' · güncel kayıt bekleniyor':d.live_ok?'':' · kısmi veri');
+    stamp.title=(d.sources||[]).map(x=>x.source+': '+(x.ok?'erişildi':x.error||'erişilemedi')).join('\n');
+  }
+}
+async function refreshBrentModel(){
+  if(!document.getElementById('brentHeadline'))return;
+  const pages=location.hostname.endsWith('github.io');
+  const urls=pages?['brent.json']:['/api/brent','https://beckbora.github.io/Akaryak-t-takip-paneli/brent.json','/brent.json'];
+  let best=null;
+  for(const url of urls){
+    try{
+      const r=await fetch(url+'?t='+Date.now(),{cache:'no-store',signal:AbortSignal.timeout(8000)});
+      if(!r.ok)continue;
+      const d=await r.json();
+      if(!d||typeof d!=='object'||!d.updated_at)continue;
+      if(!best||Date.parse(d.updated_at)>Date.parse(best.updated_at))best=d;
+      if(!d.error&&d.version>=6&&Date.now()-Date.parse(d.updated_at)<=30*60000){renderBrentSnapshot(d);return}
+    }catch(e){}
+  }
+  renderBrentSnapshot(best||{});
 }
 setTimeout(refreshBrentModel,0);
 setInterval(refreshBrentModel,600000);

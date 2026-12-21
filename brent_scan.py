@@ -1,4 +1,5 @@
 import json
+import math
 import re
 from datetime import datetime, timezone, timedelta
 
@@ -10,8 +11,8 @@ BARREL_LITERS = 158.987294928
 VAT_RATE = 0.20
 DENSITY = {"diesel": 0.845, "gasoline": 0.775}
 CIF_MED_URLS = {
-    "diesel": "https://commodityscope.com/prices/ulsd-10-ppm-mediterranean-cif",
-    "gasoline": "https://commodityscope.com/prices/gasoline-10-ppm-mediterranean-cif",
+    "diesel": "https://commodityscope.com/markets/ulsd-10ppm-mediterranean-cif",
+    "gasoline": "https://commodityscope.com/markets/gasoline-10ppm-mediterranean-cif",
 }
 YAHOO_URLS = [
     "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
@@ -40,7 +41,7 @@ MONTHS = {
 def _num(value):
     try:
         value = float(value)
-        return value if value == value else None
+        return value if math.isfinite(value) else None
     except Exception:
         return None
 
@@ -71,18 +72,22 @@ def _fetch_chart(symbol, range_name="1mo", interval="1d"):
             current = _num(meta.get("regularMarketPrice"))
             if current is None and history:
                 current = history[-1]["price"]
-            previous = _num(meta.get("previousClose")) or _num(meta.get("chartPreviousClose"))
-            if previous is None and len(history) >= 2:
-                previous = history[-2]["price"]
-            if previous is None:
-                previous = current
-            if current is None:
-                raise ValueError("Güncel fiyat bulunamadı")
+            # chartPreviousClose refers to the start of the requested range,
+            # not yesterday. Use the last completed daily bar before the quote.
+            market_time = meta.get("regularMarketTime") or (history[-1]["timestamp"] if history else None)
+            if current is None or current <= 0 or not market_time:
+                raise ValueError("Güncel fiyat veya piyasa zamanı bulunamadı")
+            market_day = datetime.fromtimestamp(market_time, timezone.utc).date()
+            completed = [h for h in history
+                         if datetime.fromtimestamp(h["timestamp"], timezone.utc).date() < market_day]
+            previous = completed[-1]["price"] if completed else _num(meta.get("previousClose"))
+            if previous is not None and previous <= 0:
+                previous = None
             return {
                 "symbol": symbol,
                 "price": current,
                 "previous_close": previous,
-                "market_time": meta.get("regularMarketTime"),
+                "market_time": market_time,
                 "history": history,
             }
         except Exception as exc:
@@ -103,74 +108,75 @@ def _parse_english_date(value):
     return None
 
 
-def _fetch_cif_med(fuel_key):
-    url = CIF_MED_URLS[fuel_key]
-    r = requests.get(url, headers=HEADERS, timeout=10)
-    r.raise_for_status()
-    soup = BeautifulSoup(r.text, "html.parser")
+def _parse_cif_med(html, fuel_key):
+    """Read the published spot assessment and its prior observation.
+
+    CommodityScope changed /prices pages to /markets in November 2026.
+    Use the dated spot table, rather than the old descriptive prose or
+    any forward curve, related-market table, or monthly average.
+    """
+    soup = BeautifulSoup(html, "html.parser")
     text = soup.get_text(" ", strip=True)
-
-    price_match = re.search(
-        r"latest indicative .*? assessment is\s*([\d,.]+)\s*USD/mt",
-        text,
-        re.I,
+    latest = re.search(
+        r"Latest assessment\s+([\d,.]+)\s*USD/mt\s+(\d{1,2}\s+[A-Za-z]+\s+20\d{2})",
+        text, re.I,
     )
-    date_match = re.search(r"dated\s+(\d{1,2}\s+[A-Za-z]+\s+20\d{2})", text, re.I)
-    if not price_match or not date_match:
-        price_match = price_match or re.search(
-            r"(?:Assessed Mid \(mt\)|CommodityScope Assessment)\s*\$?([\d,.]+)",
-            text,
-            re.I,
-        )
-        date_match = date_match or re.search(
-            r"Assessment date\s+(\d{1,2}\s+[A-Za-z]+\s+20\d{2})",
-            text,
-            re.I,
-        )
-    if not price_match or not date_match:
-        raise ValueError("CIF Med fiyatı veya tarihi ayrıştırılamadı")
+    if latest:
+        price_text, date_text = latest.groups()
+    else:
+        price_match = re.search(r"latest indicative .*? assessment is\s*([\d,.]+)\s*USD/mt", text, re.I)
+        date_match = re.search(r"dated\s+(\d{1,2}\s+[A-Za-z]+\s+20\d{2})", text, re.I)
+        price_match = price_match or re.search(r"(?:Assessed Mid \(mt\)|CommodityScope Assessment)\s*\$?([\d,.]+)", text, re.I)
+        date_match = date_match or re.search(r"Assessment date\s+(\d{1,2}\s+[A-Za-z]+\s+20\d{2})", text, re.I)
+        if not price_match or not date_match:
+            raise ValueError("CIF Med fiyatı veya tarihi ayrıştırılamadı")
+        price_text, date_text = price_match.group(1), date_match.group(1)
+    price = _num(price_text.replace(",", ""))
+    at = _parse_english_date(date_text)
+    if not at or price is None or price <= 0:
+        raise ValueError("Geçersiz CIF Med fiyatı veya tarihi")
 
-    price = float(price_match.group(1).replace(",", ""))
-    at = _parse_english_date(date_match.group(1))
-    if not at:
-        raise ValueError(f"CIF Med tarihi ayrıştırılamadı: {date_match.group(1)!r}")
-
-    daily = []
-    for tr in soup.find_all("tr"):
-        cells = [re.sub(r"\s+", " ", x.get_text(" ", strip=True)).strip() for x in tr.find_all(["th", "td"])]
-        if len(cells) < 4 or not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", cells[0]):
+    # The spot table has Date / Low / High / Mid columns, unlike the
+    # forward and related-market tables. Match the published latest row
+    # to the headline before accepting a previous value.
+    previous_at = previous_price = None
+    for table in soup.find_all("table"):
+        daily = {}
+        indexes = None
+        for tr in table.find_all("tr"):
+            cells = [re.sub(r"\s+", " ", x.get_text(" ", strip=True)).strip()
+                     for x in tr.find_all(["th", "td"])]
+            headers = [re.sub(r"\s*\(.*?\)\s*", "", c).casefold() for c in cells]
+            if all(col in headers for col in ("date", "low", "high", "mid")):
+                indexes = {col: headers.index(col) for col in ("date", "mid")}
+                continue
+            if not indexes or len(cells) <= max(indexes.values()):
+                continue
+            dt = _parse_english_date(cells[indexes["date"]])
+            mid = _num(cells[indexes["mid"]].replace("$", "").replace(",", ""))
+            if dt and mid is not None and mid > 0:
+                daily[dt] = mid
+        if at not in daily or abs(daily[at] - price) > 0.011:
             continue
-        try:
-            mid = float(cells[3].replace("$", "").replace(",", ""))
-            dt = datetime.fromisoformat(cells[0] + "T23:59:00+00:00")
-            daily.append((dt, mid))
-        except Exception:
-            continue
-    daily.sort(key=lambda x: x[0], reverse=True)
-
-    previous_at = None
-    previous_price = None
-    for dt, mid in daily:
-        if dt.date() < at.date():
-            previous_at = dt
-            previous_price = mid
+        older = [dt for dt in daily if dt < at]
+        if older:
+            previous_at = max(older)
+            previous_price = daily[previous_at]
             break
 
-    # Fallback to the headline's stated daily change when table parsing changes.
-    if previous_price is None:
+    # Legacy pages published an explicit previous-assessment delta.
+    if previous_price is None and not latest:
         move = re.search(
             r"dated\s+\d{1,2}\s+[A-Za-z]+\s+20\d{2}\s*,\s*(up|down)\s*\$?([\d,.]+)\s+from the previous daily assessment\s*\(([^)]+)\)",
-            text,
-            re.I,
+            text, re.I,
         )
         if move:
             delta = float(move.group(2).replace(",", ""))
             previous_price = price - delta if move.group(1).casefold() == "up" else price + delta
             previous_at = _parse_english_date(move.group(3))
 
-    if previous_price is None or previous_at is None:
-        raise ValueError("Önceki CIF Med günlük değerlendirmesi bulunamadı")
-
+    if previous_price is None or previous_price <= 0 or not previous_at or previous_at >= at:
+        raise ValueError("Önceki CIF Med günlük değerlendirmesi doğrulanamadı")
     return {
         "fuel_key": fuel_key,
         "price_usd_mt": price,
@@ -180,9 +186,15 @@ def _fetch_cif_med(fuel_key):
         "previous_assessment_at": previous_at,
         "previous_assessment_date": previous_at.date().isoformat(),
         "daily_change_usd_mt": round(price - previous_price, 4),
-        "url": url,
+        "url": CIF_MED_URLS[fuel_key],
         "source": "CommodityScope · CIF Med indicative",
     }
+
+
+def _fetch_cif_med(fuel_key):
+    r = requests.get(CIF_MED_URLS[fuel_key], headers=HEADERS, timeout=10)
+    r.raise_for_status()
+    return _parse_cif_med(r.text, fuel_key)
 
 
 def _price_at_or_before(quote, target_dt):
@@ -192,8 +204,10 @@ def _price_at_or_before(quote, target_dt):
     target_ts = int(target_dt.timestamp())
     eligible = [x for x in history if int(x.get("timestamp") or 0) <= target_ts]
     if eligible:
-        return float(max(eligible, key=lambda x: x["timestamp"])["price"])
-    return float(history[0]["price"])
+        point = max(eligible, key=lambda x: x["timestamp"])
+        if target_ts - int(point["timestamp"]) <= 4 * 86400:
+            return float(point["price"])
+    return None
 
 
 def _pressure_label(impact):
@@ -211,6 +225,10 @@ def _signed_expectation(expectation_data, fuel_key):
         None,
     )
     if not item or item.get("status") not in {"up", "down"} or item.get("amount") is None:
+        return None
+    domains = {x.get("domain") for x in item.get("sources_detail") or []
+               if isinstance(x, dict) and x.get("domain")}
+    if len(domains) < 2 or int(item.get("confirmation_count") or 0) < 2:
         return None
     amount = abs(float(item.get("amount") or 0))
     signed = amount if item.get("status") == "up" else -amount
@@ -262,8 +280,10 @@ def _cif_nowcast_model(fuel_key, fuel_label, cif, brent, fx, expectation):
     previous_cif = float(cif["previous_price_usd_mt"])
     density = DENSITY[fuel_key]
 
-    fx_current_assessment = _price_at_or_before(fx, at) or float(fx.get("previous_close") or fx["price"])
-    fx_previous_assessment = _price_at_or_before(fx, previous_at) or float(fx.get("previous_close") or fx["price"])
+    fx_current_assessment = _price_at_or_before(fx, at)
+    fx_previous_assessment = _price_at_or_before(fx, previous_at)
+    if not fx_current_assessment or not fx_previous_assessment:
+        raise ValueError("CIF Med değerlendirme tarihlerine ait USD/TL geçmişi yok")
 
     current_product_cost = current_cif * fx_current_assessment * density / 1000.0
     previous_product_cost = previous_cif * fx_previous_assessment * density / 1000.0
@@ -272,14 +292,16 @@ def _cif_nowcast_model(fuel_key, fuel_label, cif, brent, fx, expectation):
 
     # Brent is not allowed to rewrite the already-published CIF daily estimate.
     # It is used only to show pressure for the NEXT still-unpublished pricing cycle.
-    brent_at_assessment = _price_at_or_before(brent, at) or float(brent.get("previous_close") or brent["price"])
-    brent_now = float(brent["price"])
+    brent_at_assessment = _price_at_or_before(brent, at)
+    brent_now = float(brent["price"]) if brent else None
     fx_now = float(fx["price"])
-    brent_ratio = brent_now / brent_at_assessment if brent_at_assessment else 1.0
-    next_cif_nowcast = current_cif * brent_ratio
-    next_product_cost = next_cif_nowcast * fx_now * density / 1000.0
-    next_cycle_signal = (next_product_cost - current_product_cost) * (1.0 + VAT_RATE)
-    next_status, next_label = _pressure_label(next_cycle_signal)
+    next_cif_nowcast = next_cycle_signal = None
+    next_status, next_label = "unavailable", "Brent geçmişi veya fiyatı alınamadı"
+    if brent_at_assessment and brent_now:
+        next_cif_nowcast = current_cif * brent_now / brent_at_assessment
+        next_product_cost = next_cif_nowcast * fx_now * density / 1000.0
+        next_cycle_signal = (next_product_cost - current_product_cost) * (1.0 + VAT_RATE)
+        next_status, next_label = _pressure_label(next_cycle_signal)
 
     comparison = _compare_model(calculated_impact, expectation)
 
@@ -301,12 +323,12 @@ def _cif_nowcast_model(fuel_key, fuel_label, cif, brent, fx, expectation):
         "fx_current_assessment": round(fx_current_assessment, 4),
         "previous_product_cost_tl_l": round(previous_product_cost, 3),
         "current_product_cost_tl_l": round(current_product_cost, 3),
-        "next_cycle_signal_tl_l": round(next_cycle_signal, 2),
+        "next_cycle_signal_tl_l": round(next_cycle_signal, 2) if next_cycle_signal is not None else None,
         "next_cycle_status": next_status,
         "next_cycle_label": next_label,
-        "next_cif_nowcast_usd_mt": round(next_cif_nowcast, 2),
-        "brent_at_assessment_usd_bbl": round(brent_at_assessment, 4),
-        "brent_now_usd_bbl": round(brent_now, 4),
+        "next_cif_nowcast_usd_mt": round(next_cif_nowcast, 2) if next_cif_nowcast is not None else None,
+        "brent_at_assessment_usd_bbl": round(brent_at_assessment, 4) if brent_at_assessment is not None else None,
+        "brent_now_usd_bbl": round(brent_now, 4) if brent_now is not None else None,
         "comparison": comparison,
         "source": cif["source"],
         "source_url": cif["url"],
@@ -323,104 +345,93 @@ def scan_brent(saved=None, price_data=None, expectation_data=None):
     expectation_data = expectation_data if isinstance(expectation_data, dict) else {}
     now = datetime.now(timezone.utc)
     sources = []
-
-    try:
-        brent = _fetch_chart("BZ=F")
-        sources.append({"source": "Yahoo Finance · Brent BZ=F", "ok": True})
-    except Exception as exc:
-        brent = None
-        sources.append({"source": "Yahoo Finance · Brent BZ=F", "ok": False, "error": str(exc)[:180]})
-    try:
-        fx = _fetch_chart("TRY=X")
-        sources.append({"source": "Yahoo Finance · USD/TRY", "ok": True})
-    except Exception as exc:
-        fx = None
-        sources.append({"source": "Yahoo Finance · USD/TRY", "ok": False, "error": str(exc)[:180]})
+    quotes = {}
+    for key, symbol, label in (("brent", "BZ=F", "Yahoo Finance · Brent BZ=F"),
+                               ("usdtry", "TRY=X", "Yahoo Finance · USD/TRY")):
+        try:
+            quote = _fetch_chart(symbol)
+            quote_time = datetime.fromtimestamp(quote["market_time"], timezone.utc)
+            if now - quote_time > timedelta(days=4) or quote_time > now + timedelta(hours=1):
+                raise ValueError("Piyasa fiyatının zamanı güncel değil")
+            quotes[key] = quote
+            sources.append({"source": label, "ok": True, "market_time": quote_time.isoformat()})
+        except Exception as exc:
+            sources.append({"source": label, "ok": False, "error": str(exc)[:180]})
 
     cif = {}
     for fuel_key, label in (("diesel", "CIF Med ULSD"), ("gasoline", "CIF Med Benzin")):
         try:
-            cif[fuel_key] = _fetch_cif_med(fuel_key)
-            sources.append({"source": f"CommodityScope · {label}", "ok": True})
+            assessment = _fetch_cif_med(fuel_key)
+            age = (now.date() - assessment["assessment_at"].date()).days
+            # Allow weekends/holidays; never present old records as today's data.
+            if not 0 <= age <= 7:
+                raise ValueError("Son CIF Med değerlendirmesi güncel değil")
+            cif[fuel_key] = assessment
+            sources.append({"source": f"CommodityScope · {label}", "ok": True,
+                            "assessment_date": assessment["assessment_date"]})
         except Exception as exc:
             sources.append({"source": f"CommodityScope · {label}", "ok": False, "error": str(exc)[:180]})
 
-    if not brent or not fx or "diesel" not in cif or "gasoline" not in cif:
-        fallback = dict(saved)
-        fallback["updated_at"] = now.isoformat()
-        fallback["live_ok"] = False
-        fallback["sources"] = sources
-        fallback["error"] = "Brent, USD/TL veya CIF Med verisi alınamadı; son kayıt gösteriliyor."
-        return fallback
+    brent, fx = quotes.get("brent"), quotes.get("usdtry")
+    models = {}
+    model_errors = {}
+    for fuel_key, label in (("diesel", "MOTORİN"), ("gasoline", "BENZİN")):
+        if not fx or fuel_key not in cif:
+            model_errors[fuel_key] = "Güncel CIF Med veya USD/TL verisi yok"
+            continue
+        try:
+            models[fuel_key] = _cif_nowcast_model(
+                fuel_key, label, cif[fuel_key], brent, fx, _signed_expectation(expectation_data, fuel_key))
+        except Exception as exc:
+            model_errors[fuel_key] = str(exc)[:180]
 
-    diesel_exp = _signed_expectation(expectation_data, "diesel")
-    gasoline_exp = _signed_expectation(expectation_data, "gasoline")
-    diesel_model = _cif_nowcast_model("diesel", "MOTORİN", cif["diesel"], brent, fx, diesel_exp)
-    gasoline_model = _cif_nowcast_model("gasoline", "BENZİN", cif["gasoline"], brent, fx, gasoline_exp)
+    def public_quote(key, field, prev_field):
+        quote = quotes.get(key)
+        if not quote:
+            return {}
+        current, previous = quote["price"], quote.get("previous_close")
+        return {field: round(current, 4),
+                prev_field: round(previous, 4) if previous else None,
+                "change_percent": round((current / previous - 1) * 100, 3) if previous else None,
+                "market_time": datetime.fromtimestamp(quote["market_time"], timezone.utc).isoformat(),
+                "symbol": quote["symbol"]}
 
-    active_model = max(
-        [diesel_model, gasoline_model],
-        key=lambda x: abs(float(x.get("estimated_impact_tl_l") or 0)),
-    )
-
-    brent_now = float(brent["price"])
-    brent_prev = float(brent.get("previous_close") or brent_now)
-    fx_now = float(fx["price"])
-    fx_prev = float(fx.get("previous_close") or fx_now)
-    crude_now = brent_now * fx_now / BARREL_LITERS
-    crude_prev = brent_prev * fx_prev / BARREL_LITERS
-    crude_daily_impact = (crude_now - crude_prev) * (1.0 + VAT_RATE)
-    crude_status, crude_label = _pressure_label(crude_daily_impact)
-
+    brent_public = public_quote("brent", "price_usd_bbl", "previous_close_usd_bbl")
+    fx_public = public_quote("usdtry", "rate", "previous_close")
+    if brent_public:
+        brent_public["quote_type"] = "delayed_futures_quote"
+        prev = brent_public["previous_close_usd_bbl"]
+        brent_public["change_usd"] = round(brent_public["price_usd_bbl"] - prev, 4) if prev else None
+    active = max(models.values(), key=lambda x: abs(x["estimated_impact_tl_l"])) if models else None
+    turkey_model = {
+        "status": active["status"], "label": active["label"],
+        "estimated_pump_impact_tl_l": active["estimated_impact_tl_l"],
+        "fuel_key": active["fuel_key"], "basis": active["basis"],
+        "formula": "(güncel CIF Med × güncel değerlendirme kuru − önceki CIF Med × önceki değerlendirme kuru) × yoğunluk × KDV",
+        "note": "Ana tahmin CIF Med ve USD/TL farkından hesaplanır; Brent yalnız sonraki fiyatlama baskısını gösterir.",
+    } if active else {}
+    crude_context = {}
+    if brent and fx and brent.get("previous_close") and fx.get("previous_close"):
+        crude_now = brent["price"] * fx["price"] / BARREL_LITERS
+        crude_prev = brent["previous_close"] * fx["previous_close"] / BARREL_LITERS
+        crude_impact = (crude_now - crude_prev) * (1.0 + VAT_RATE)
+        status, label = _pressure_label(crude_impact)
+        crude_context = {"status": status, "label": label, "daily_theoretical_impact_tl_l": round(crude_impact, 2)}
     history = list(saved.get("history") or [])
-    history.append({
-        "timestamp": now.isoformat(),
-        "brent_usd": round(brent_now, 4),
-        "usdtry": round(fx_now, 4),
-        "diesel_model_tl_l": diesel_model["estimated_impact_tl_l"],
-        "gasoline_model_tl_l": gasoline_model["estimated_impact_tl_l"],
-    })
-    history = history[-1008:]
-
+    if brent and fx:
+        history.append({"timestamp": now.isoformat(), "brent_usd": brent_public["price_usd_bbl"],
+                        "usdtry": fx_public["rate"],
+                        "diesel_model_tl_l": models.get("diesel", {}).get("estimated_impact_tl_l"),
+                        "gasoline_model_tl_l": models.get("gasoline", {}).get("estimated_impact_tl_l")})
     return {
         "updated_at": now.isoformat(),
-        "live_ok": True,
-        "brent": {
-            "price_usd_bbl": round(brent_now, 4),
-            "previous_close_usd_bbl": round(brent_prev, 4),
-            "change_usd": round(brent_now - brent_prev, 4),
-            "change_percent": round(((brent_now / brent_prev) - 1.0) * 100.0, 3) if brent_prev else 0,
-            "symbol": "BZ=F",
-            "quote_type": "delayed_futures_quote",
-        },
-        "usdtry": {
-            "rate": round(fx_now, 4),
-            "previous_close": round(fx_prev, 4),
-            "change_percent": round(((fx_now / fx_prev) - 1.0) * 100.0, 3) if fx_prev else 0,
-            "symbol": "TRY=X",
-        },
-        "cif_med": {
-            "diesel": {k: v for k, v in cif["diesel"].items() if k not in {"assessment_at", "previous_assessment_at"}},
-            "gasoline": {k: v for k, v in cif["gasoline"].items() if k not in {"assessment_at", "previous_assessment_at"}},
-        },
-        "fuel_models": {"diesel": diesel_model, "gasoline": gasoline_model},
-        "turkey_model": {
-            "status": active_model["status"],
-            "label": active_model["label"],
-            "estimated_pump_impact_tl_l": active_model["estimated_impact_tl_l"],
-            "fuel_key": active_model["fuel_key"],
-            "basis": active_model["basis"],
-            "formula": "(güncel CIF Med × güncel değerlendirme kuru − önceki CIF Med × önceki değerlendirme kuru) × yoğunluk × KDV",
-            "note": "Ana tahmin son iki yayımlanmış CIF Med günlük ürün fiyatı ve USD/TL farkından hesaplanır. Brent yalnız sonraki fiyatlama baskısını 10 dakikada bir gösterir; haber beklentisi ana tahmine dahil edilmez.",
-        },
-        "brent_only_context": {
-            "status": crude_status,
-            "label": crude_label,
-            "daily_theoretical_impact_tl_l": round(crude_daily_impact, 2),
-        },
-        "history": history,
-        "sources": sources,
-        "version": 5,
+        "live_ok": bool(brent and fx and len(models) == 2),
+        "brent": brent_public, "usdtry": fx_public,
+        "cif_med": {key: {k: v for k, v in row.items() if k not in {"assessment_at", "previous_assessment_at"}}
+                    for key, row in cif.items()},
+        "fuel_models": models, "model_errors": model_errors, "turkey_model": turkey_model,
+        "brent_only_context": crude_context,
+        "history": history[-1008:], "sources": sources, "version": 6,
     }
 
 

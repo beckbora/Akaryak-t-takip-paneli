@@ -281,9 +281,9 @@ def brent_data(live: int = 0):
         data = scan_brent(
             saved=saved,
             price_data=_snapshot_json('prices.json', PRICE_DATA)[0],
-            expectation_data=_snapshot_json('price_expectation.json', EXPECTATION_DATA)[0],
+            expectation_data=_safe_expectation_snapshot(_snapshot_json('price_expectation.json', EXPECTATION_DATA)[0]),
         )
-        return JSONResponse(content=_safe_expectation_snapshot(data), headers={'Cache-Control': 'no-store, max-age=0'})
+        return JSONResponse(content=data, headers={'Cache-Control': 'no-store, max-age=0'})
     except Exception as exc:
         if saved:
             return JSONResponse(content=saved, headers={'Cache-Control': 'no-store, max-age=0', 'X-Snapshot-Source': snapshot_source})
