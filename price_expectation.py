@@ -17,6 +17,8 @@ TR_TZ = ZoneInfo('Europe/Istanbul')
 EXPECTATION_DATA = ROOT / 'price_expectation.json'
 PRICE_DATA = ROOT / 'prices.json'
 VERIFIED_FORECAST_AMOUNTS = ROOT / 'verified_forecast_amounts.json'
+FORECAST_REPORTS = ROOT / 'verified_forecast_reports.json'
+DATED_LOOKBACK_DAYS = 5
 
 HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/142.0 Safari/537.36',
@@ -42,6 +44,8 @@ SOURCE_NAMES = {
     'dunya.com': 'Dünya',
     'cumhuriyet.com.tr': 'Cumhuriyet',
     'sozcu.com.tr': 'Sözcü',
+    't24.com.tr': 'T24',
+    'haber7.com': 'Haber7',
 }
 SOURCE_PRIORITY = {
     'aa.com.tr': 12,
@@ -60,6 +64,8 @@ SOURCE_PRIORITY = {
     'dunya.com': 6,
     'cumhuriyet.com.tr': 5,
     'sozcu.com.tr': 5,
+    't24.com.tr': 6,
+    'haber7.com': 5,
     'endeks24.com': 4,
 }
 
@@ -204,7 +210,7 @@ def _rss(query):
 
 def _google_news_rss(query):
     url = (
-        'https://news.google.com/rss/search?q=' + quote_plus(query + ' when:2d')
+        'https://news.google.com/rss/search?q=' + quote_plus(query + ' when:5d')
         + '&hl=tr&gl=TR&ceid=TR:tr'
     )
     rows = []
@@ -272,12 +278,11 @@ def _effective_date(text, published):
     low = _norm(text)
 
     # Explicit Turkish date, year optional.
-    m = re.search(
+    for m in re.finditer(
         r'\b(\d{1,2})\s+(Ocak|Şubat|Subat|Mart|Nisan|Mayıs|Mayis|Haziran|Temmuz|Ağustos|Agustos|Eylül|Eylul|Ekim|Kasım|Kasim|Aralık|Aralik)(?:\s+(20\d{2}))?\b',
         text or '',
         re.I,
-    )
-    if m:
+    ):
         try:
             year = int(m.group(3)) if m.group(3) else local.year
             month = TR_MONTHS[m.group(2).casefold()]
@@ -285,7 +290,7 @@ def _effective_date(text, published):
             # Avoid mistaking an article's own publication date for the effective date
             # unless wording around the text indicates applicability.
             pos = m.start()
-            around = _norm((text or '')[max(0, pos-80):m.end()+100])
+            around = _norm((text or '')[pos:m.end()+55])
             if any(x in around for x in ('geçerli', 'itibaren', 'başlayacak', 'baslayacak', 'yansıyacak', 'yansiyacak')):
                 return candidate.isoformat()
         except Exception:
@@ -319,8 +324,12 @@ def _consensus_event(fuel_rows):
     latest_dt = max((x.get('published') for x in fuel_rows if x.get('published')), default=None)
     if not latest_dt:
         return None, []
-    recent = [r for r in fuel_rows if r.get('published')
-              and latest_dt - r['published'] <= timedelta(hours=36)]
+    dated = {r.get('effective_date') for r in fuel_rows if r.get('effective_date')}
+    shared_date = next(iter(dated)) if len(dated) == 1 else None
+    recent = [r for r in fuel_rows if r.get('published') and (
+        latest_dt - r['published'] <= timedelta(hours=36)
+        or (shared_date and r.get('effective_date') == shared_date
+            and latest_dt - r['published'] <= timedelta(days=DATED_LOOKBACK_DAYS)))]
 
     # Multiple articles from one publisher count as one vote. Completed changes
     # are never reused as fresh forecasts.
@@ -368,7 +377,9 @@ def _consensus_event(fuel_rows):
     merged['sources_detail'] = [
         {'name': r.get('source') or SOURCE_NAMES.get(r['domain']) or r['domain'],
          'domain': r['domain'], 'url': r.get('url'),
-         'published_at': r['published'].isoformat()}
+         'published_at': r['published'].isoformat(),
+         'status': r['status'], 'effective_date': r.get('effective_date'),
+         'amount': r.get('amount')}
         for r in group
     ]
     merged['confidence'] = 'high' if len(group) >= 3 else (
@@ -518,10 +529,18 @@ def _amount_for_fuel(text, fuel_key):
         return None
 
     amounts = []
+    compound_spans = []
+    for m in re.finditer(r'(?<!\d)(\d{1,2})\s*lira\s+(\d{1,2})\s*kuruş\b', low):
+        value = int(m.group(1)) + int(m.group(2)) / 100
+        if 0.05 <= value <= 20:
+            amounts.append((m.start(), m.end(), value))
+            compound_spans.append((m.start(), m.end()))
     for m in re.finditer(
         r'(?<!\d)(\d{1,2}(?:[.,]\d{1,2})?)\s*(TL|₺|lira|liraya|kuruş|kurus)\b',
         low, re.I,
     ):
+        if any(start <= m.start() < end for start, end in compound_spans):
+            continue
         value = float(m.group(1).replace(',', '.'))
         if m.group(2) in ('kuruş', 'kurus'):
             value /= 100
@@ -753,9 +772,87 @@ def _verified_news_amount(fuel_key, status, now, published_sources, effective_da
     return None
 
 
+def _dated_report_rows(records, now, *, reviewed=False):
+    """Reuse only explicit, date-bound publication evidence, never an undated alert."""
+    today = now.astimezone(TR_TZ).date()
+    rows = []
+    for record in records:
+        try:
+            domain = record['domain']
+            status = record['status']
+            fuel = record['fuel_key']
+            published = datetime.fromisoformat(record['published_at'])
+            due = datetime.fromisoformat(record['effective_date']).date()
+            url = record['url']
+            if (SOURCE_PRIORITY.get(domain, 0) < 5
+                    or status not in {'up', 'down'} or fuel not in {'diesel', 'gasoline', 'lpg'}
+                    or published.tzinfo is None or published > now
+                    or now - published > timedelta(days=DATED_LOOKBACK_DAYS)
+                    or not today <= due <= today + timedelta(days=DATED_LOOKBACK_DAYS)
+                    or not url or (_accepted_host(url) != domain and
+                        (reviewed or _host(url) != 'news.google.com'))):
+                continue
+            if reviewed and now >= datetime.fromisoformat(record['valid_until']):
+                continue
+            amount = record.get('amount')
+            if amount is not None:
+                amount = float(amount)
+                if not 0.05 <= amount <= 20:
+                    continue
+            rows.append({
+                'domain': domain, 'source': SOURCE_NAMES[domain], 'status': status,
+                'fuel_key': fuel, 'published': published, 'effective_date': due.isoformat(),
+                'url': url, 'amount': amount, 'retained': True,
+                'reviewed': reviewed, 'previously_displayed': reviewed and bool(record.get('previously_displayed')),
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    return rows
+
+
+def _reviewed_forecast_rows(now):
+    return _dated_report_rows(_read_json(FORECAST_REPORTS).get('reports') or [], now, reviewed=True)
+
+
+def _saved_forecast_rows(saved, now):
+    records = []
+    for item in saved.get('items') or []:
+        if item.get('status') not in {'up', 'down'} or not item.get('effective_date'):
+            continue
+        matches = [
+            dict(source, fuel_key=item['fuel_key'])
+            for source in item.get('sources_detail') or []
+            if source.get('status') == item['status']
+            and source.get('effective_date') == item['effective_date']
+        ]
+        if len({r.get('domain') for r in matches}) >= 2:
+            records.extend(matches)
+    return _dated_report_rows(records, now)
+
+
+def _merge_retained_reports(live_rows, retained_rows):
+    """Do not allow old stored evidence to overrule a newer opposing report."""
+    output = list(live_rows)
+    for row in retained_rows:
+        # A newer cancellation/different direction needs renewed corroboration.
+        if any(r['fuel_key'] == row['fuel_key'] and r['status'] != row['status']
+               and r['published'] >= row['published'] for r in live_rows):
+            continue
+        # Prefer a direct, dated URL over the same publisher's undated RSS item.
+        same = [r for r in output if r['fuel_key'] == row['fuel_key']
+                and r['domain'] == row['domain'] and r['status'] == row['status']]
+        if any(r.get('effective_date') and r['published'] >= row['published'] for r in same):
+            continue
+        if any(r.get('effective_date') and r['effective_date'] != row['effective_date'] for r in same):
+            continue
+        output = [r for r in output if r not in same] + [row]
+    return output
+
+
 def scan_price_expectation(saved=None, price_data=None):
     now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(days=2)
+    cutoff = now - timedelta(days=DATED_LOOKBACK_DAYS)
+    undated_cutoff = now - timedelta(days=2)
     saved = saved if isinstance(saved, dict) else _read_json(EXPECTATION_DATA)
     price_data = price_data if isinstance(price_data, dict) else _read_json(PRICE_DATA)
 
@@ -791,7 +888,18 @@ def scan_price_expectation(saved=None, price_data=None):
         if _accepted_host(row.get('url') or ''):
             article_text = _article_text(row)
         text = (row.get('title') or '') + '. ' + (row.get('description') or '')
-        effective_date = _effective_date(text, published)
+        # A date has to belong to the actual fuel-specific event; an undated
+        # headline still expires after 48 hours, not five days.
+        effective_date = _effective_date(event_sentence, published)
+        if not effective_date and len(fuel_keys) == 1:
+            for sentence in re.split(r'(?<=[.!?])\s+', (row.get('description') or '') + '. ' + article_text[:4500]):
+                article_status, article_keys, event = _explicit_news_event({'title': sentence})
+                if article_status == status and article_keys == fuel_keys:
+                    effective_date = _effective_date(event, published)
+                    if effective_date:
+                        break
+        if published < undated_cutoff and not effective_date:
+            continue
         if effective_date and effective_date < now.astimezone(TR_TZ).date().isoformat():
             # Old predictions whose date has already passed aren't new alerts.
             continue
@@ -817,6 +925,9 @@ def scan_price_expectation(saved=None, price_data=None):
                 ), None),
                 'effective_date': effective_date if len(fuel_keys) == 1 else None,
             })
+
+    reviewed_rows = _reviewed_forecast_rows(now)
+    rows = _merge_retained_reports(rows, reviewed_rows + _saved_forecast_rows(saved, now))
 
     status_rank = {
         'realized_up': 5, 'realized_down': 5,
@@ -923,6 +1034,10 @@ def scan_price_expectation(saved=None, price_data=None):
             'confirmation_count': int(item.get('confirmation_count') or 1),
             'sources_detail': item.get('sources_detail') or [],
             'confidence': item.get('confidence') or 'single',
+            'restored_previously_displayed': any(
+                r.get('previously_displayed') and r['fuel_key'] == fuel_key
+                and r['status'] == item['status'] and r['effective_date'] == item.get('effective_date')
+                and r.get('amount') == item.get('amount') for r in reviewed_rows),
         })
 
     return {
@@ -933,6 +1048,7 @@ def scan_price_expectation(saved=None, price_data=None):
         'next_daily_check': '12:00 Europe/Istanbul',
         'discovery': ['bing_rss', 'google_news_rss'],
         'consensus_window_hours': 36,
+        'dated_forecast_lookback_days': DATED_LOOKBACK_DAYS,
         'minimum_independent_sources': 2,
     }
 

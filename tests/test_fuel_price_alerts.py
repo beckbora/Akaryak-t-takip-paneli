@@ -18,6 +18,12 @@ def items():
             for k, name in [('diesel', 'MOTORİN'), ('gasoline', 'BENZİN'), ('lpg', 'LPG')]]
 
 class FuelPriceAlertTests(unittest.TestCase):
+    def setUp(self):
+        # Isolate fixture tests from time-limited manually reviewed reports.
+        patcher = patch('price_expectation._reviewed_forecast_rows', return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_three_independent_fuels(self):
         for sentence, expected in [('Benzine indirim geldi', 'gasoline'),
                                    ('Motorine indirim geldi', 'diesel'),
