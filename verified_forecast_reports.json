@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "purpose": "Reviewed dated news reports; expire automatically; not official or pump confirmation",
+  "reports": [
+    {
+      "fuel_key": "diesel",
+      "status": "up",
+      "amount": 3.15,
+      "effective_date": "2026-12-22",
+      "domain": "ekoturk.com",
+      "url": "https://www.ekoturk.com/sektorler/motorine-3-15-tl-zam-bekleniyor",
+      "published_at": "2026-12-19T12:34:00+03:00",
+      "valid_until": "2026-12-23T00:00:00+03:00",
+      "previously_displayed": true
+    },
+    {
+      "fuel_key": "diesel",
+      "status": "up",
+      "amount": 3.15,
+      "effective_date": "2026-12-22",
+      "domain": "sozcu.com.tr",
+      "url": "https://www.sozcu.com.tr/sali-gunune-dikkat-akaryakitta-tabelalar-sil-bastan-p392090",
+      "published_at": "2026-12-20T08:15:00+03:00",
+      "valid_until": "2026-12-23T00:00:00+03:00",
+      "previously_displayed": true
+    },
+    {
+      "fuel_key": "diesel",
+      "status": "up",
+      "amount": 3.15,
+      "effective_date": "2026-12-22",
+      "domain": "haber7.com",
+      "url": "https://m.haber7.com/ekonomi/haber/3686657-akaryakitta-tabela-yeniden-degisiyor-sali-gunu-pompaya-yansiyacak",
+      "published_at": "2026-12-21T09:17:00+03:00",
+      "valid_until": "2026-12-23T00:00:00+03:00",
+      "previously_displayed": true
+    }
+  ]
+}
